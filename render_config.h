@@ -1,0 +1,21 @@
+#ifndef RENDER_CONFIG_H
+#define RENDER_CONFIG_H
+
+/* Shared by C and the preprocessed 68000 assembly. */
+#define SCREEN_W 80
+#define SCREEN_H 112
+#define DISPLAY_SCALE_X 2
+#define DISPLAY_W (SCREEN_W * DISPLAY_SCALE_X)
+#define DISPLAY_H SCREEN_H
+#define TILE_COLS (DISPLAY_W / 8)
+#define TILE_ROWS (DISPLAY_H / 8)
+#define TILE_COUNT (TILE_COLS * TILE_ROWS)
+#define TILE_BYTES (TILE_COUNT * 32)
+#define VIEW_TILE_X ((320 - DISPLAY_W) / 16)
+#define VIEW_TILE_Y ((224 - DISPLAY_H) / 16)
+#define VRAM_BANK0 0x0020
+#define VRAM_BANK1 (VRAM_BANK0 + TILE_BYTES)
+#define VDP_BANK0_COMMAND (0x4000 + (VRAM_BANK0 & 0x3FFF))
+#define VDP_BANK1_COMMAND (0x4000 + (VRAM_BANK1 & 0x3FFF))
+
+#endif
