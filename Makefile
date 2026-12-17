@@ -1,18 +1,44 @@
 CC = m68k-linux-gnu-gcc
 LD = m68k-linux-gnu-ld
+OBJCOPY = m68k-linux-gnu-objcopy
+OBJDUMP = m68k-linux-gnu-objdump
 CFLAGS = -m68000 -O2 -fomit-frame-pointer -fno-builtin -ffreestanding -Wall -Wextra
 ASFLAGS = -m68000 -x assembler-with-cpp
 
-LEVEL_SOURCE ?= level_data.c
-OBJS = boot.o draw_col.o bsp_render.o trig_tables.o level_data.o minimap.o fps.o hud.o main.o
-TARGET = doom_bsp.md
+# make PROFILE=1 enables the stable HUD timing chart; PROFILE=0 disables it.
+PROFILE ?= 1
+CFLAGS += -DVISUAL_PROFILE=$(PROFILE)
+ASFLAGS += -DVISUAL_PROFILE=$(PROFILE)
 
-all: $(TARGET)
+# Original E1M1 stays in level_data.c and its saved copy level_e1m1.c.
+# Restore it with: make LEVEL_SOURCE=level_e1m1.c
+LEVEL_SOURCE ?= level_simple.c
+OBJS = boot.o draw_col.o bsp_render.o trig_tables.o level_data.o minimap.o fps.o hud.o profile.o main.o
+TARGET = doom_bsp.md
+ELF = doom_bsp.elf
+DUMP = doom_bsp.dump
+
+all: $(TARGET) $(DUMP)
+
+.PHONY: dump
+dump: $(DUMP)
+
+$(ELF): $(OBJS) linker.ld Makefile
+	$(LD) -T linker.ld --oformat=elf32-m68k $(OBJS) -o $@
+
+$(DUMP): $(ELF)
+	$(OBJDUMP) -d -S -t $< > $@
 
 $(OBJS): render_config.h
+boot.o bsp_render.o main.o hud.o profile.o: raster_profile.h .profile-config
 
-$(TARGET): $(OBJS) linker.ld Makefile
-	$(LD) -T linker.ld $(OBJS) -o $(TARGET)
+# Rebuild affected objects when switching modes without requiring make clean.
+.profile-config: FORCE
+	@printf '%s\n' '$(PROFILE)' | cmp -s - $@ || printf '%s\n' '$(PROFILE)' > $@
+
+
+$(TARGET): $(ELF)
+	$(OBJCOPY) -O binary $< $@
 	python3 -c 'import struct; data = bytearray(open("$(TARGET)", "rb").read()); data += b"\xFF" * ((0x20000 - len(data) % 0x20000) % 0x20000); struct.pack_into(">I", data, 0x1A4, len(data) - 1); csum = sum(struct.unpack(f">{(len(data)-0x200)//2}H", data[0x200:])) & 0xFFFF; struct.pack_into(">H", data, 0x18E, csum); open("$(TARGET)", "wb").write(data)'
 
 boot.o: boot.s
@@ -21,7 +47,7 @@ boot.o: boot.s
 draw_col.o: draw_col.s
 	$(CC) $(ASFLAGS) -c draw_col.s -o draw_col.o
 
-bsp_render.o: bsp_render.c bsp.h
+bsp_render.o: bsp_render.c bsp.h inv_z.h
 	$(CC) $(CFLAGS) -c bsp_render.c -o bsp_render.o
 
 trig_tables.o: trig_tables.c
@@ -43,6 +69,9 @@ fps.o: fps.c fps.h hud.h
 hud.o: hud.c hud.h
 	$(CC) $(CFLAGS) -c hud.c -o hud.o
 
+profile.o: profile.c raster_profile.h hud.h
+	$(CC) $(CFLAGS) -c profile.c -o profile.o
+
 main.o: main.c bsp.h fps.h hud.h
 	$(CC) $(CFLAGS) -c main.c -o main.o
 
@@ -50,20 +79,44 @@ main.o: main.c bsp.h fps.h hud.h
 .PHONY: all clean test
 HOSTCC ?= cc
 QEMU ?= qemu-m68k
+TEST_CPPFLAGS ?= -DVIEW_DISTANCE=1024 -DSTAGE_CULL_ENABLED=1 -DSTAGE_PROJ_ENABLED=1 -DSTAGE_DRAW_ENABLED=1
 TEST_SOURCES = test_render.c bsp_render.c test_level.c trig_tables.c minimap.c fps.c hud.c
 
 test:
 	@set -eu; tmp=$$(mktemp -d /tmp/bsp-tests.XXXXXX); \
 	echo "Test artifacts: $$tmp"; \
-	$(HOSTCC) -DHOST_TEST -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $(TEST_SOURCES) -o "$$tmp/host"; \
+	$(HOSTCC) $(TEST_CPPFLAGS) -DHOST_TEST -DBSP_VIS_TEST -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_simple.c level_simple.c bsp_render.c trig_tables.c -o "$$tmp/simple-host"; \
+	"$$tmp/simple-host"; \
+	$(CC) $(TEST_CPPFLAGS) -m68000 -DBSP_VIS_TEST -O2 -static -Wl,-z,noexecstack test_simple.c level_simple.c bsp_render.c trig_tables.c -x assembler-with-cpp draw_col.s -x none -o "$$tmp/simple-m68k"; \
+	$(QEMU) "$$tmp/simple-m68k"; \
+	for stage in CULL PROJ DRAW; do \
+	  $(HOSTCC) $(TEST_CPPFLAGS) -USTAGE_$${stage}_ENABLED -DSTAGE_$${stage}_ENABLED=0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_stages.c bsp_render.c test_bsp_level.c trig_tables.c -o "$$tmp/stage-host"; \
+	  "$$tmp/stage-host"; \
+	  $(CC) $(TEST_CPPFLAGS) -m68000 -USTAGE_$${stage}_ENABLED -DSTAGE_$${stage}_ENABLED=0 -O2 -static -Wl,-z,noexecstack test_stages.c bsp_render.c test_bsp_level.c trig_tables.c -o "$$tmp/stage-m68k"; \
+	  $(QEMU) "$$tmp/stage-m68k"; \
+	done; \
+	$(HOSTCC) $(TEST_CPPFLAGS) -DPROJECTION_TEST -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_projection.c bsp_render.c test_level.c trig_tables.c -o "$$tmp/projection-host"; \
+	"$$tmp/projection-host"; \
+	$(CC) $(TEST_CPPFLAGS) -DPROJECTION_TEST -m68000 -O2 -static -Wl,-z,noexecstack test_projection.c bsp_render.c test_level.c trig_tables.c -o "$$tmp/projection-m68k"; \
+	$(QEMU) "$$tmp/projection-m68k"; \
+	$(HOSTCC) $(TEST_CPPFLAGS) -DHEIGHT_TEST -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_height.c bsp_render.c test_level.c trig_tables.c -o "$$tmp/height-host"; \
+	"$$tmp/height-host"; \
+	$(CC) $(TEST_CPPFLAGS) -DHEIGHT_TEST -m68000 -O2 -static -Wl,-z,noexecstack test_height.c bsp_render.c test_level.c trig_tables.c -o "$$tmp/height-m68k"; \
+	$(QEMU) "$$tmp/height-m68k"; \
+	$(HOSTCC) $(TEST_CPPFLAGS) -DPROFILE_TEST -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_profile.c profile.c hud.c -o "$$tmp/profile-host"; \
+	"$$tmp/profile-host"; \
+	$(CC) $(TEST_CPPFLAGS) -DPROFILE_TEST -m68000 -O2 -static -Wl,-z,noexecstack test_profile.c profile.c hud.c -o "$$tmp/profile-m68k"; \
+	$(QEMU) "$$tmp/profile-m68k"; \
+	$(HOSTCC) $(TEST_CPPFLAGS) -DHOST_TEST -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $(TEST_SOURCES) -o "$$tmp/host"; \
 	"$$tmp/host" sweep; "$$tmp/host" > "$$tmp/host.frames"; \
-	$(CC) -m68000 -O2 -static -Wl,-z,noexecstack test_asm.c -x assembler-with-cpp draw_col.s -x none -o "$$tmp/asm"; \
+	$(CC) $(TEST_CPPFLAGS) -m68000 -O2 -static -Wl,-z,noexecstack test_asm.c -x assembler-with-cpp draw_col.s -x none -o "$$tmp/asm"; \
 	$(QEMU) "$$tmp/asm"; \
-	$(CC) -m68000 -O2 -static -Wl,-z,noexecstack $(TEST_SOURCES) -x assembler-with-cpp draw_col.s -x none -o "$$tmp/m68k"; \
+	$(CC) $(TEST_CPPFLAGS) -m68000 -O2 -static -Wl,-z,noexecstack $(TEST_SOURCES) -x assembler-with-cpp draw_col.s -x none -o "$$tmp/m68k"; \
 	$(QEMU) "$$tmp/m68k" > "$$tmp/m68k.frames"; \
 	cmp "$$tmp/host.frames" "$$tmp/m68k.frames"; \
 	echo "128 frames including minimap, host vs 68000: PASS"
+	HOSTCC="$(HOSTCC)" CC="$(CC)" QEMU="$(QEMU)" sh ./test_converter.sh
 	HOSTCC="$(HOSTCC)" CC="$(CC)" QEMU="$(QEMU)" sh ./test_bsp.sh
 
 clean:
-	rm -f $(OBJS) $(TARGET) doom_bsp.bin
+	rm -f $(OBJS) $(TARGET) $(ELF) $(DUMP) doom_bsp.bin .profile-config

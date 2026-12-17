@@ -3,3 +3,5 @@
 *.zip
 *.o
 *.bak
+*.dump
+*.elf

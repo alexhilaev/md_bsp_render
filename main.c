@@ -1,10 +1,12 @@
 #include "bsp.h"
 #include "fps.h"
 #include "hud.h"
+#include "raster_profile.h"
 
 extern volatile uint32_t vblank_counter;
 
 extern void vdp_init(void);
+extern void vdp_vsync(void);
 extern void vdp_load_palette(const uint16_t *pal_16);
 extern void vdp_setup_tilemap(void);
 extern void vdp_dma_tiles(const uint32_t *src, uint16_t num_bytes);
@@ -44,6 +46,7 @@ int main(void) {
     vdp_setup_tilemap();
     hud_init();
 
+
     Player player = player_start;
     player.angle &= 1023;
     /* Start at the map bounds' center, independent of imported spawn units. */
@@ -67,8 +70,11 @@ int main(void) {
     FpsCounter fps;
     int16_t refresh_hz = (*(volatile uint8_t *)0xA10001 & 0x40) ? 50 : 60;
     fps_init(&fps, vblank_counter, refresh_hz);
+    profile_init(refresh_hz);
 
     while (1) {
+        raster_stage(RASTER_HUD);
+#if STAGE_HUD_ENABLED
         uint8_t pad = read_joypad();
 
         if (pad & BTN_LEFT)  player.angle = (player.angle + 8) & 1023;
@@ -100,13 +106,28 @@ int main(void) {
         if (sector != NO_SECTOR)
             player.z = ((int32_t)sectors[sector].floor_h + 48) * 65536L;
 
+#endif
         render_bsp(&player);
+        raster_stage(RASTER_HUD);
+#if HUD_MINIMAP_ENABLED && STAGE_HUD_ENABLED
         draw_minimap(&player);
+#endif
         draw_fps(&fps);
+#if STAGE_CONV_ENABLED
+        raster_stage(RASTER_CONVERT);
         convert_fb_to_tiles_asm(frame_buffer, vdp_tile_buffer);
+#endif
+#if STAGE_DMA_ENABLED
+        raster_stage(RASTER_DMA);
         vdp_dma_tiles(vdp_tile_buffer, sizeof(vdp_tile_buffer));
+#elif STAGE_WAIT_ENABLED
+        raster_stage(RASTER_IDLE);
+        vdp_vsync();
+#endif
+        raster_stage(RASTER_HUD);
         hud_upload();
         fps_record_frame(&fps, vblank_counter);
+        profile_frame_end();
     }
 
     return 0;

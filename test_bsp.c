@@ -7,7 +7,7 @@ void draw_column_asm(uint8_t *dst, int16_t count, uint32_t color) {
     if (count <= 0 || count > SCREEN_H || dst < frame_buffer ||
         dst + count > frame_buffer + sizeof(frame_buffer) ||
         (dst - frame_buffer) % SCREEN_H + count > SCREEN_H) __builtin_trap();
-    memset(dst, color & 15, count);
+    memset(dst, color & 255, count);
 }
 #endif
 
@@ -82,7 +82,8 @@ int main(void) {
         fputs("Portal incorrectly occluded far room\n", stderr);
         return 1;
     }
-    if (frame_buffer[HALF_W * SCREEN_H + HALF_H] != 7) {
+    if (frame_buffer[HALF_W * SCREEN_H + HALF_H] !=
+        FB_PIXEL(VIEW_DISTANCE > 0 && VIEW_DISTANCE < 448 ? 2 : 7)) {
         fputs("Far room not visible through opening\n", stderr);
         return 1;
     }
@@ -104,9 +105,9 @@ int main(void) {
                     edge_columns(&p, edges);
                     uint32_t hash = 2166136261UL, full = hash;
                     for (unsigned i = 0; i < sizeof(frame_buffer); ++i) {
-                        full = (full ^ frame_buffer[i]) * 16777619UL;
+                        full = (full ^ (frame_buffer[i] & 15)) * 16777619UL;
                         if (!edges[i / SCREEN_H])
-                            hash = (hash ^ frame_buffer[i]) * 16777619UL;
+                            hash = (hash ^ (frame_buffer[i] & 15)) * 16777619UL;
                     }
 #ifdef BSP_TEST_CHAIN
                     if (x == -128 || x == 128) hash = 0;

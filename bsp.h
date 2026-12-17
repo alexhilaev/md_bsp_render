@@ -10,7 +10,8 @@
 /* Horizontal pixels become twice as wide on screen. Compensate vertically. */
 #define FOCAL_LEN_Y (FOCAL_LEN_X * DISPLAY_SCALE_X)
 
-// Буфер кадра в RAM: [X][Y], младшие 4 бита каждого байта = индекс цвета (0..15)
+/* Column-major [X][Y]: palette index in low nibble; mode 3 duplicates
+ * it into the high nibble so conversion can copy packed pixel pairs. */
 extern uint8_t frame_buffer[SCREEN_W * SCREEN_H];
 
 // Ассемблерная функция заливки столбца (draw_col.s)

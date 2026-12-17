@@ -13,7 +13,7 @@ void draw_column_asm(uint8_t *dst, int16_t count, uint32_t color) {
             fputs("column write outside framebuffer\n", stderr);
             __builtin_trap();
         }
-        memset(dst, color & 15, count);
+        memset(dst, color & 255, count);
     }
 }
 #endif
@@ -65,13 +65,13 @@ static int test_sectors(void) {
     /* Central window: upper lintel and lower sill hide geometry, but the
      * horizontal eye ray reaches the far room wall (not a solid pillar). */
     const uint8_t *col = frame_buffer + HALF_W * SCREEN_H;
-    if (col[15] != 6 || col[56] != 3 || col[75] != 6) {
+    if (col[15] != FB_PIXEL(6) || col[56] != FB_PIXEL(3) || col[75] != FB_PIXEL(6)) {
         fprintf(stderr, "window pixels: %u %u %u (expected 6 3 6)\n",
                 col[15], col[56], col[75]);
         return 1;
     }
     /* The far edge cannot overwrite the near sector ceiling/floor. */
-    if (col[30] != 1 || col[64] != 5) {
+    if (col[30] != FB_PIXEL(1) || col[64] != FB_PIXEL(5)) {
         fprintf(stderr, "plane pixels: %u %u\n", col[30], col[64]);
         return 1;
     }
@@ -79,14 +79,14 @@ static int test_sectors(void) {
     p.z = 64L * 65536L;
     render_bsp(&p);
     col = frame_buffer + HALF_W * SCREEN_H;
-    if (col[0] != 1 || col[SCREEN_H - 1] != 5) {
+    if (col[0] != FB_PIXEL(1) || col[SCREEN_H - 1] != FB_PIXEL(5)) {
         fprintf(stderr, "inside planes: %u %u\n", col[0], col[SCREEN_H - 1]);
         return 1;
     }
     /* Far solid wall: one black pixel at each boundary, with its interior
      * and the surrounding ceiling/floor left unchanged. */
-    if (col[35] != 1 || col[36] != 0 || col[37] != 3 ||
-        col[74] != 3 || col[75] != 0 || col[76] != 2) {
+    if (col[35] != FB_PIXEL(1) || col[36] != FB_PIXEL(0) || col[37] != FB_PIXEL(3) ||
+        col[74] != FB_PIXEL(3) || col[75] != FB_PIXEL(0) || col[76] != FB_PIXEL(2)) {
         fprintf(stderr, "wall outline pixels: %u %u %u %u %u %u\n",
                 col[35], col[36], col[37], col[74], col[75], col[76]);
         return 1;

@@ -1,4 +1,6 @@
 #include "bsp.h"
+#include "raster_profile.h"
+#include "inv_z.h"
 
 /* --- Профайлер на базе VDP V-counter (0xC00008) --- */
 #define VDP_VCOUNTER (*(volatile uint8_t *)0xC00008)
@@ -15,11 +17,15 @@ enum {
 uint16_t prof_lines[PROF_COUNT];
 
 static inline uint8_t prof_start(void) {
+#ifdef NUMERIC_PROFILE
     return VDP_VCOUNTER;
+#else
+    return 0;
+#endif
 }
 
 static inline uint16_t prof_diff(uint8_t start) {
-    uint8_t end = VDP_VCOUNTER;
+    uint8_t end = prof_start();
     return end >= start ? (uint16_t)(end - start) : (uint16_t)((262 - start) + end);
 }
 /* -------------------------------------------------- */
@@ -54,17 +60,53 @@ static int16_t clamp_y(int32_t y) {
     return y < 0 ? 0 : y > SCREEN_H ? SCREEN_H : (int16_t)y;
 }
 
-static int16_t height_y(int16_t height, int32_t eye, int32_t inverse) {
-    int32_t scaled = ((int32_t)height - eye) * FOCAL_LEN_Y;
-    /* Split the reciprocal to keep full int16 height ranges in 32 bits. */
-    int32_t pixels = scaled * (inverse / 256) / 1024;
-    pixels += scaled * (inverse % 256) / 262144L;
-    return clamp_y(HALF_H - pixels);
+/* GCC can merge a C word-multiply fast path back into __mulsi3. Keep the
+ * native instruction explicit on the 68000, with a portable test equivalent. */
+static inline uint32_t multiply_words(uint16_t a, uint16_t b) {
+#ifdef __m68k__
+    uint32_t result = a;
+    __asm__("mulu.w %1,%0" : "+d"(result) : "d"(b) : "cc");
+    return result;
+#else
+    return (uint32_t)a * b;
+#endif
 }
 
+static int16_t height_y(int16_t height, int32_t eye, int32_t inverse) {
+    int32_t scaled = ((int32_t)height - eye) * FOCAL_LEN_Y;
+    /* Work on magnitudes so shifts preserve C division's truncation toward
+     * zero, including negative heights. No reciprocal lookup is needed:
+     * every divisor here is a power of two. */
+    uint32_t magnitude = scaled < 0 ? -(uint32_t)scaled : (uint32_t)scaled;
+    uint32_t reciprocal = inverse < 0 ? -(uint32_t)inverse : (uint32_t)inverse;
+    uint32_t coarse = reciprocal >> 8, fine = reciprocal & 255U;
+    uint32_t pixels;
+    /* Normal room heights fit one unsigned word. Force native MULU.W
+     * instead of the general 32-bit multiplication helper on this path. */
+    if (magnitude <= 65535U && coarse <= 65535U) {
+        uint16_t m = magnitude, c = coarse, f = fine;
+        pixels = multiply_words(m, c) >> 10;
+        pixels += multiply_words(m, f) >> 18;
+    } else {
+        pixels = (magnitude * coarse) >> 10;
+        pixels += (magnitude * fine) >> 18;
+    }
+    int32_t signed_pixels = (scaled < 0) != (inverse < 0) ?
+        -(int32_t)pixels : (int32_t)pixels;
+    return clamp_y(HALF_H - signed_pixels);
+}
+
+#ifdef HEIGHT_TEST
+int16_t test_height_y(int16_t height, int32_t eye, int32_t inverse) {
+    return height_y(height, eye, inverse);
+}
+#endif
+
 static void span(int16_t x, int16_t top, int16_t bottom, uint32_t color) {
-    if (bottom > top)
+    if (!STAGE_DRAW_ENABLED) return;
+    if (bottom > top) {
         draw_column_asm(frame_buffer + x * SCREEN_H + top, bottom - top, color);
+    }
 }
 
 /* Most map-relative coordinates fit a signed word. Keep that fact visible
@@ -81,7 +123,41 @@ static inline void camera_space(int32_t x, int32_t y, int16_t s, int16_t c,
     }
 }
 
+/* Exact reciprocal, including the near-plane value wider than a word. */
+static int32_t inverse_z(int32_t z) {
+    if (z == 4) return 65536L;
+    if (z >= 5 && z < 4096) return inv_z[z];
+    return 262144L / z;
+}
+
+static int32_t project_offset(int32_t transverse, int32_t z, int32_t inverse) {
+    int32_t numerator = transverse * FOCAL_LEN_X;
+    uint32_t magnitude = numerator < 0 ? -(uint32_t)numerator : (uint32_t)numerator;
+    if (z == 4) {
+        int32_t q = magnitude >> 2;
+        return numerator < 0 ? -q : q;
+    }
+    if (z >= 5 && z < 4096 && magnitude <= 65535U) {
+        uint32_t q = multiply_words((uint16_t)magnitude, (uint16_t)inverse) >> 18;
+        /* The truncated reciprocal underestimates the quotient by at most
+         * one: magnitude / 2^18 < 1. Correct it to retain exact C rounding
+         * and segment coverage. Both correction operands fit MULU.W. */
+        uint32_t remainder = magnitude - multiply_words((uint16_t)q, (uint16_t)z);
+        if (remainder >= (uint32_t)z) ++q;
+        return numerator < 0 ? -(int32_t)q : (int32_t)q;
+    }
+    return numerator / z;
+}
+
+#ifdef PROJECTION_TEST
+int32_t test_inverse_z(int32_t z) { return inverse_z(z); }
+int32_t test_project_offset(int32_t t, int32_t z) {
+    return project_offset(t, z, inverse_z(z));
+}
+#endif
+
 static int project_seg(uint16_t index, const Player *p, int16_t s, int16_t c, Projected *out) {
+    if (!STAGE_PROJ_ENABLED) return 0;
     const Seg *seg = &segs[index];
     /* A same-sector boundary has no wall bands or plane transition. */
     if (seg->front_sector == seg->back_sector) return 0;
@@ -94,6 +170,9 @@ static int project_seg(uint16_t index, const Player *p, int16_t s, int16_t c, Pr
     int32_t az, bz, at, bt;
     camera_space(ax, ay, s, c, &az, &at);
     camera_space(bx, by, s, c, &bz, &bt);
+#if VIEW_DISTANCE > 0
+    if (az > VIEW_DISTANCE && bz > VIEW_DISTANCE) return 0;
+#endif
     if (az < 4 && bz < 4) return 0;
     if (az < 4) {
         at += (bt - at) * (4 - az) / (bz - az);
@@ -102,14 +181,15 @@ static int project_seg(uint16_t index, const Player *p, int16_t s, int16_t c, Pr
         bt += (at - bt) * (4 - bz) / (az - bz);
         bz = 4;
     }
-    int32_t right = HALF_W + at * FOCAL_LEN_X / az;
-    int32_t left = HALF_W + bt * FOCAL_LEN_X / bz;
+    int32_t inverse_right = inverse_z(az), inverse_left = inverse_z(bz);
+    int32_t right = HALF_W + project_offset(at, az, inverse_right);
+    int32_t left = HALF_W + project_offset(bt, bz, inverse_left);
     /* Front sector lies to the left of the directed segment. */
     if (right <= left || right <= 0 || left >= SCREEN_W) return 0;
     out->left = left;
     out->right = right;
-    out->inverse_left = 262144L / bz;
-    out->inverse_step = (262144L / az - out->inverse_left) / (right - left);
+    out->inverse_left = inverse_left;
+    out->inverse_step = (inverse_right - inverse_left) / (right - left);
     out->seg = index;
     return 1;
 }
@@ -170,10 +250,10 @@ uint16_t level_sector_at(int16_t x, int16_t y) {
  * blue out of ordinary materials without rewriting their geometry or colors. */
 static uint32_t surface_color(uint32_t color) {
     static const uint32_t neutral[16] = {
-        0x00000000, 0x01010101, 0x02020202, 0x03030303,
-        0x04040404, 0x05050505, 0x06060606, 0x07070707,
-        0x04040404, 0x01010101, 0x04040404, 0x03030303,
-        0x03030303, 0x02020202, 0x05050505, 0x06060606
+        FB_COLOR32(0x00000000), FB_COLOR32(0x01010101), FB_COLOR32(0x02020202), FB_COLOR32(0x03030303),
+        FB_COLOR32(0x04040404), FB_COLOR32(0x05050505), FB_COLOR32(0x06060606), FB_COLOR32(0x07070707),
+        FB_COLOR32(0x04040404), FB_COLOR32(0x01010101), FB_COLOR32(0x04040404), FB_COLOR32(0x03030303),
+        FB_COLOR32(0x03030303), FB_COLOR32(0x02020202), FB_COLOR32(0x05050505), FB_COLOR32(0x06060606)
     };
     return neutral[color & 15];
 }
@@ -184,25 +264,90 @@ static inline void wall_span(int16_t x, int16_t top, int16_t bottom,
                              int16_t edge_top, int16_t edge_bottom,
                              uint32_t color) {
     if (bottom <= top) return;
-    span(x, top, bottom, color);
+    draw_column_asm(frame_buffer + x * SCREEN_H + top, bottom - top, color);
     uint8_t *column = frame_buffer + x * SCREEN_H;
-    if (top == edge_top && edge_top > 0) column[top] = 0;
-    if (bottom == edge_bottom && edge_bottom < SCREEN_H) column[bottom - 1] = 0;
+    if (top == edge_top && edge_top > 0) column[top] = RASTER_OUTLINE_BLACK;
+    if (bottom == edge_bottom && edge_bottom < SCREEN_H) column[bottom - 1] = RASTER_OUTLINE_BLACK;
+}
+
+/* BSP-only interpolation state: do not enlarge the 1024-entry flat list.
+ * Heights are UNCLAMPED 16.16; clipping happens only at the current column. */
+typedef struct {
+    int32_t y[4], step[4];
+} HeightSteps;
+
+static int prepare_heights(const Seg *wall, int32_t eye, int32_t first,
+                           int32_t last, int16_t width, HeightSteps *out) {
+    const Sector *front = &sectors[wall->front_sector];
+    int16_t heights[4] = {front->ceil_h, front->floor_h,
+                          front->ceil_h, front->floor_h};
+    if (wall->back_sector != NO_SECTOR) {
+        const Sector *back = &sectors[wall->back_sector];
+        if (back->ceil_h < heights[2]) heights[2] = back->ceil_h;
+        if (back->floor_h > heights[3]) heights[3] = back->floor_h;
+    }
+    if (first < 0 || first > 65536L || last < 0 || last > 65536L) return 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i >= 2 && heights[i] == heights[i - 2]) {
+            out->y[i] = out->y[i - 2];
+            out->step[i] = out->step[i - 2];
+            continue;
+        }
+        int32_t scaled = ((int32_t)heights[i] - eye) * FOCAL_LEN_Y;
+        uint32_t magnitude = scaled < 0 ? -(uint32_t)scaled : (uint32_t)scaled;
+        /* At z=4 this bounds both the signed 16.16 result and endpoint
+         * subtraction. Extreme sector heights retain the reference path. */
+        if (magnitude > 120000U) return 0;
+        int32_t endpoints[2];
+        for (unsigned j = 0; j < 2; ++j) {
+            uint32_t inverse = j ? (uint32_t)last : (uint32_t)first;
+            /* scaled * inverse / 4, without a 64-bit helper or overflow.
+             * Keep fractional precision instead of rounding to pixels. */
+            uint32_t pixels = (magnitude * (inverse >> 8) << 6) +
+                              ((magnitude * (inverse & 255U)) >> 2);
+            endpoints[j] = HALF_H * 65536L +
+                           (scaled < 0 ? (int32_t)pixels : -(int32_t)pixels);
+        }
+        out->y[i] = endpoints[0];
+        out->step[i] = width > 1 ?
+            (endpoints[1] - endpoints[0]) / (width - 1) : 0;
+    }
+    return 1;
+}
+
+#ifdef HEIGHT_TEST
+int test_height_steps(uint16_t index, int32_t eye, int32_t first,
+                      int32_t last, int16_t width, int16_t x, int32_t *result) {
+    HeightSteps heights;
+    if (!prepare_heights(&segs[index], eye, first, last, width, &heights)) return 0;
+    for (unsigned i = 0; i < 4; ++i)
+        result[i] = heights.y[i] + heights.step[i] * x;
+    return 1;
+}
+#endif
+
+static int16_t stepped_y(int32_t y) {
+    if (y <= 0) return 0;
+    if (y >= SCREEN_H * 65536L) return SCREEN_H;
+    return (int16_t)(y >> 16);
 }
 
 static void draw_hit(int16_t x, const Seg *wall, int32_t depth, int32_t eye,
+                     const HeightSteps *heights,
                      int16_t *top_out, int16_t *bottom_out) {
     int16_t top = *top_out, bottom = *bottom_out;
     const Sector *front = &sectors[wall->front_sector];
-    int16_t edge_ceiling = height_y(front->ceil_h, eye, depth);
-    int16_t edge_floor = height_y(front->floor_h, eye, depth);
+
+    int16_t edge_ceiling = heights ? stepped_y(heights->y[0]) : height_y(front->ceil_h, eye, depth);
+    int16_t edge_floor = heights ? stepped_y(heights->y[1]) : height_y(front->floor_h, eye, depth);
+
     int16_t ceiling = edge_ceiling, floor = edge_floor;
     if (ceiling > bottom) ceiling = bottom;
     if (ceiling < top) ceiling = top;
     if (floor < ceiling) floor = ceiling;
     if (floor > bottom) floor = bottom;
     /* Ordinary ceilings use the dedicated charcoal palette entry. */
-    span(x, top, ceiling, front->ceil_color == SKY_COLOR ? 0x09090909 : 0x01010101);
+    span(x, top, ceiling, front->ceil_color == SKY_COLOR ? FB_COLOR32(0x09090909) : FB_COLOR32(0x01010101));
     span(x, floor, bottom, surface_color(front->floor_color));
     top = ceiling;
     bottom = floor;
@@ -221,8 +366,10 @@ static void draw_hit(int16_t x, const Seg *wall, int32_t depth, int32_t eye,
         *bottom_out = bottom;
         return;
     }
-    int16_t edge_upper = height_y(opening_ceil, eye, depth);
-    int16_t edge_lower = height_y(opening_floor, eye, depth);
+
+    int16_t edge_upper = heights ? stepped_y(heights->y[2]) : height_y(opening_ceil, eye, depth);
+    int16_t edge_lower = heights ? stepped_y(heights->y[3]) : height_y(opening_floor, eye, depth);
+
     int16_t upper = edge_upper, lower = edge_lower;
     if (upper < top) upper = top;
     if (upper > bottom) upper = bottom;
@@ -265,9 +412,10 @@ static void render_flat(const Player *p) {
     /* Level data must satisfy seg_count <= MAX_RENDER_SEGS. Fail visibly
      * rather than writing past scratch RAM if an invalid level is linked. */
     if (seg_count > MAX_RENDER_SEGS) {
-        for (int16_t x = 0; x < SCREEN_W; ++x) span(x, 0, SCREEN_H, 0x06060606);
+        for (int16_t x = 0; x < SCREEN_W; ++x) span(x, 0, SCREEN_H, FB_COLOR32(0x06060606));
         return;
     }
+    raster_stage(RASTER_PROJECT);
     uint8_t t = prof_start();
     int16_t s = sin_table[p->angle & 1023], c = cos_table[p->angle & 1023];
     for (uint16_t i = 0; i < seg_count; ++i)
@@ -275,11 +423,13 @@ static void render_flat(const Player *p) {
     prof_lines[PROF_PROJECT] += prof_diff(t);
 
     for (int16_t x = 0; x < SCREEN_W; ++x) {
+        raster_stage(RASTER_DRAW);
         t = prof_start();
-        span(x, 0, HALF_H, 0x01010101);
-        span(x, HALF_H, SCREEN_H, 0x02020202);
+        span(x, 0, HALF_H, FB_COLOR32(0x01010101));
+        span(x, HALF_H, SCREEN_H, FB_COLOR32(0x02020202));
         prof_lines[PROF_CLEAR] += prof_diff(t);
 
+        raster_stage(RASTER_CULL);
         uint16_t count = 0;
         for (uint16_t i = 0; i < projected_count; ++i) {
             const Projected *q = &work.flat[i];
@@ -291,7 +441,8 @@ static void render_flat(const Player *p) {
         for (uint16_t i = count / 2; i > 0; --i) sift_hit(i - 1, count);
         int16_t top = 0, bottom = SCREEN_H;
         while (count && top < bottom) {
-            const Seg *wall = &segs[work.flat[hit_indices[0]].seg];
+            const Projected *q = &work.flat[hit_indices[0]];
+            const Seg *wall = &segs[q->seg];
             int32_t depth = hit_depth[0], eye = p->z >> 16;
             --count;
             if (count) {
@@ -299,8 +450,29 @@ static void render_flat(const Player *p) {
                 hit_depth[0] = hit_depth[count];
                 sift_hit(0, count);
             }
+            raster_stage(RASTER_DRAW);
             t = prof_start();
-            draw_hit(x, wall, depth, eye, &top, &bottom);
+#if VIEW_DISTANCE > 0
+            if (depth < (262144L + VIEW_DISTANCE - 1) / VIEW_DISTANCE) continue;
+#endif
+            if (STAGE_DRAW_ENABLED) {
+#ifdef BSP_REFERENCE_HEIGHT_STEPS
+                /* Test-only independently depth-sorted reference, using the
+                 * same raster rounding without a larger projection cache. */
+                int16_t left = q->left < 0 ? 0 : q->left;
+                int16_t right = q->right > SCREEN_W ? SCREEN_W : q->right;
+                int32_t first = q->inverse_left + q->inverse_step * (left - q->left);
+                HeightSteps heights;
+                int use_heights = prepare_heights(wall, eye, first,
+                    first + q->inverse_step * (right - left - 1), right - left, &heights);
+                if (use_heights)
+                    for (unsigned edge = 0; edge < 4; ++edge)
+                        heights.y[edge] += heights.step[edge] * (x - left);
+                draw_hit(x, wall, depth, eye, use_heights ? &heights : 0, &top, &bottom);
+#else
+                draw_hit(x, wall, depth, eye, 0, &top, &bottom);
+#endif
+            }
             prof_lines[PROF_DRAW] += prof_diff(t);
         }
     }
@@ -407,10 +579,21 @@ static int prepare_tree(void) {
     return 1;
 }
 
-/* Reject only if all four bounding-box corners are outside the same frustum
- * plane, or every column in its conservative screen range is already closed.
- * Bounds crossing the near plane retain the whole horizontal screen range. */
-static int bounds_visible(const Bounds *b, const Player *p, int16_t s, int16_t c) {
+/* Internal nodes use only division-free frustum/far-plane rejection. Leaves
+ * additionally project their conservative screen range and check whether any
+ * column remains open. Near-plane crossings retain the whole screen range. */
+static int bounds_visible(const Bounds *b, const Player *p, int16_t s, int16_t c,
+                          int check_columns) {
+#if VIEW_DISTANCE > 0
+    /* Closest AABB support corner along the camera-forward axis. If even
+     * this corner is beyond the far plane, reject the entire subtree before
+     * the four corner projections (and their divisions). */
+    int32_t nearest_z, unused_t;
+    int32_t near_x = (c >= 0 ? b->min_x : b->max_x) - (p->x >> 16);
+    int32_t near_y = (s >= 0 ? b->min_y : b->max_y) - (p->y >> 16);
+    camera_space(near_x, near_y, s, c, &nearest_z, &unused_t);
+    if (nearest_z > VIEW_DISTANCE) return 0;
+#endif
     uint16_t behind = 0, outside_left = 0, outside_right = 0;
     int32_t left = SCREEN_W, right = 0;
     for (uint16_t i = 0; i < 4; ++i) {
@@ -421,13 +604,14 @@ static int bounds_visible(const Bounds *b, const Player *p, int16_t s, int16_t c
         if (z < 4) ++behind;
         if (t < -z) ++outside_left;
         if (t > z) ++outside_right;
-        if (z >= 4) {
+        if (check_columns && z >= 4) {
             int32_t screen_x = HALF_W + t * FOCAL_LEN_X / z;
             if (screen_x < left) left = screen_x;
             if (screen_x > right) right = screen_x;
         }
     }
     if (behind == 4 || outside_left == 4 || outside_right == 4) return 0;
+    if (!check_columns) return 1;
     if (behind) { left = 0; right = SCREEN_W - 1; }
     /* Expand one column for integer projection rounding. */
     if (left > 0) --left;
@@ -444,11 +628,10 @@ uint16_t bsp_test_leaves, bsp_test_projected, bsp_test_rejected;
 #endif
 
 static void render_tree(const Player *p) {
+    raster_stage(RASTER_DRAW);
     uint8_t t = prof_start();
     int16_t s = sin_table[p->angle & 1023], c = cos_table[p->angle & 1023];
     for (int16_t x = 0; x < SCREEN_W; ++x) {
-        span(x, 0, HALF_H, 0x01010101);
-        span(x, HALF_H, SCREEN_H, 0x02020202);
         clip_top[x] = 0;
         clip_bottom[x] = SCREEN_H;
     }
@@ -457,10 +640,12 @@ static void render_tree(const Player *p) {
     uint16_t count = 1, open_columns = SCREEN_W;
     work.tree.stack[0] = node_count ? node_count - 1U : 0x8000U;
     while (count) {
+        raster_stage(RASTER_CULL);
         uint16_t child = work.tree.stack[--count];
 
         t = prof_start();
-        int vis = bounds_visible(&work.tree.bounds[bound_index(child)], p, s, c);
+        int vis = bounds_visible(&work.tree.bounds[bound_index(child)], p, s, c,
+                                 (child & 0x8000U) != 0);
         prof_lines[PROF_BOUNDS] += prof_diff(t);
 
         if (!vis) {
@@ -490,20 +675,34 @@ static void render_tree(const Player *p) {
 #ifdef BSP_VIS_TEST
             ++bsp_test_projected;
 #endif
+            raster_stage(RASTER_PROJECT);
             t = prof_start();
             int proj = project_seg(ss->first_seg + i, p, s, c, &q);
             prof_lines[PROF_PROJECT] += prof_diff(t);
 
             if (!proj) continue;
 
+            raster_stage(RASTER_DRAW);
             t = prof_start();
             int16_t left = q.left < 0 ? 0 : q.left;
             int16_t right = q.right > SCREEN_W ? SCREEN_W : q.right;
             int32_t depth = q.inverse_left + q.inverse_step * (left - q.left);
+            HeightSteps heights;
+            int use_heights = STAGE_DRAW_ENABLED && prepare_heights(&segs[q.seg],
+                p->z >> 16, depth, depth + q.inverse_step * (right - left - 1),
+                right - left, &heights);
             for (int16_t x = left; x < right; ++x, depth += q.inverse_step) {
+                /* Advance even across occluded/distance-rejected columns. */
+                if (use_heights && x != left)
+                    for (unsigned edge = 0; edge < 4; ++edge)
+                        heights.y[edge] += heights.step[edge];
                 if (clip_top[x] >= clip_bottom[x]) continue;
-                draw_hit(x, &segs[q.seg], depth, p->z >> 16,
-                         &clip_top[x], &clip_bottom[x]);
+#if VIEW_DISTANCE > 0
+                /* Clip crossing walls using their existing reciprocal depth. */
+                if (depth < (262144L + VIEW_DISTANCE - 1) / VIEW_DISTANCE) continue;
+#endif
+                if (STAGE_DRAW_ENABLED) draw_hit(x, &segs[q.seg], depth, p->z >> 16,
+                         use_heights ? &heights : 0, &clip_top[x], &clip_bottom[x]);
                 if (clip_top[x] >= clip_bottom[x] && !--open_columns) {
 #ifdef BSP_VIS_TEST
                     bsp_test_rejected += count;
@@ -511,20 +710,33 @@ static void render_tree(const Player *p) {
                     prof_lines[PROF_DRAW] += prof_diff(t);
                     return;
                 }
+
             }
             prof_lines[PROF_DRAW] += prof_diff(t);
         }
     }
+    /* Only unresolved portal intervals need a background. This also covers
+     * distance rejection, empty views and positions outside the map. */
+    raster_stage(RASTER_DRAW);
+    for (int16_t x = 0; x < SCREEN_W; ++x) {
+        int16_t top = clip_top[x], bottom = clip_bottom[x];
+        int16_t middle = HALF_H;
+        if (middle < top) middle = top;
+        if (middle > bottom) middle = bottom;
+        span(x, top, middle, FB_COLOR32(0x01010101));
+        span(x, middle, bottom, FB_COLOR32(0x02020202));
+    }
 }
 
 void render_bsp(const Player *p) {
+    raster_stage(RASTER_CULL);
     for (uint8_t i = 0; i < PROF_COUNT; ++i) prof_lines[i] = 0;
     uint8_t t_total = prof_start();
 
 #ifdef BSP_VIS_TEST
     bsp_test_leaves = bsp_test_projected = bsp_test_rejected = 0;
 #endif
-#ifndef BSP_FORCE_FLAT
+#if !defined(BSP_FORCE_FLAT) && STAGE_CULL_ENABLED
     if (prepare_tree()) {
         render_tree(p);
         prof_lines[PROF_TOTAL] = prof_diff(t_total);

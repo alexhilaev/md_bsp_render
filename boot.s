@@ -25,7 +25,7 @@
     .long   _exc_handler        | Line 1010
     .long   _exc_handler        | Line 1111
     .dcb.l  16, _exc_handler    | Reserved / Spurious / Autovectors 1-3
-    .long   _vblank_irq         | Level 4 (H-Blank)
+    .long   _hblank_irq         | Level 4 (H-Blank)
     .long   _exc_handler        | Level 5
     .long   _vblank_irq         | Level 6 (V-Blank)
     .long   _exc_handler        | Level 7
@@ -59,6 +59,37 @@ _vblank_irq:
     move.w  0xC00004, %d0       | Acknowledge VDP interrupt
     addq.l  #1, vblank_counter
     move.l  (%sp)+, %d0
+    rte
+
+| H interrupt at band boundaries (55,111,167,223 in the current layout).
+| DMA windows leave a guard before each display-on boundary.
+_hblank_irq:
+#if VDP_MARGIN_BLANKING
+    move.l  %d0, -(%sp)
+    move.w  0xC00004, %d0
+    btst    #7, %d0
+    beq.s   .hint_no_vblank
+    addq.l  #1, vblank_counter
+.hint_no_vblank:
+    moveq   #0, %d0
+    move.b  0xC00008, %d0
+    cmpi.w  #VDP_VISIBLE_TOP-1, %d0
+    blo.s   .hint_off
+    cmpi.w  #VDP_VISIBLE_BOTTOM-1, %d0
+    bhs.s   .hint_off
+    tst.b   display_enabled
+    bne.s   .hint_done
+    move.w  #0x8174, 0xC00004
+    move.b  #1, display_enabled
+    bra.s   .hint_done
+.hint_off:
+    tst.b   display_enabled
+    beq.s   .hint_done
+    move.w  #0x8134, 0xC00004
+    clr.b   display_enabled
+.hint_done:
+    move.l  (%sp)+, %d0
+#endif
     rte
 
 _start:
@@ -101,7 +132,7 @@ _start:
 | Инициализация регистров VDP (режим 320x224, Plane A = 0xC000)
 vdp_init:
     lea     0xC00004, %a0       | VDP Control Port
-    move.w  #0x8004, (%a0)      | Reg 0: H-Int off, HV counter on
+    move.w  #0x8004, (%a0)      | Keep H interrupts off during setup
     move.w  #0x8174, (%a0)      | Reg 1: Display on, V-Int on, DMA on, V28 (224px)
     move.w  #0x8230, (%a0)      | Reg 2: Plane A nametable = 0xC000
     move.w  #0x833C, (%a0)      | Reg 3: Window = 0xF000
@@ -115,6 +146,12 @@ vdp_init:
     move.w  #0x9001, (%a0)      | Reg 16: Scroll size 64x32 tiles
     move.w  #0x9100, (%a0)      | Reg 17: Window H pos 0
     move.w  #0x9200, (%a0)      | Reg 18: Window V pos 0
+#if VDP_MARGIN_BLANKING
+    move.w  #0x8134, (%a0)      | Start with display blanked
+    clr.b   display_enabled
+    move.w  #(0x8A00+VDP_HINT_LINES-1), (%a0) | H interrupt band interval
+    move.w  #0x8014, (%a0)      | Enable H interrupt
+#endif
     rts
 
 | void vdp_load_palette(const uint16_t *pal_16)
@@ -182,6 +219,34 @@ vdp_setup_tilemap:
 | void vdp_dma_tiles(const uint32_t *src, uint16_t num_bytes)
 | Upload TILE_BYTES bytes into the hidden VRAM tile bank.
 vdp_dma_tiles:
+#if VISUAL_PROFILE || VDP_MARGIN_BLANKING
+    | Chunks keep DMA stalls below one refresh so VBlank ticks are not lost.
+    movem.l %d2-%d4/%a2, -(%sp)
+    move.l  20(%sp), %a2
+    moveq   #0, %d4
+    move.w  26(%sp), %d4
+    moveq   #0, %d2
+.profile_dma_loop:
+    move.l  %d4, %d3
+    cmpi.l  #1024, %d3
+    bls.s   .profile_dma_size
+    move.l  #1024, %d3
+.profile_dma_size:
+#if VDP_MARGIN_BLANKING
+    bsr     vdp_wait_dma_margin
+#endif
+    move.l  %d3, -(%sp)
+    move.l  %a2, -(%sp)
+    bsr     vdp_dma_chunk
+    addq.l  #8, %sp
+    adda.l  %d3, %a2
+    add.w   %d3, %d2
+    sub.l   %d3, %d4
+    bne.s   .profile_dma_loop
+    movem.l (%sp)+, %d2-%d4/%a2
+    bra     .dma_present
+vdp_dma_chunk:
+#endif
     move.l  %d2, -(%sp)
     move.l  8(%sp), %d0         | src address
     move.w  14(%sp), %d1        | length in bytes
@@ -215,24 +280,60 @@ vdp_dma_tiles:
     move.w  %d2, (%a0)
 
     | Upload only into the hidden bank.
+#if VISUAL_PROFILE || VDP_MARGIN_BLANKING
+    move.w  #VRAM_BANK0, %d2
+    tst.w   back_bank
+    beq.s   .profile_dma_dest
+    move.w  #VRAM_BANK1, %d2
+.profile_dma_dest:
+    add.w   2(%sp), %d2         | Saved wrapper byte offset
+    moveq   #0, %d1
+    move.w  %d2, %d1
+    lsr.w   #8, %d1
+    lsr.w   #6, %d1
+    ori.w   #0x0080, %d1
+    andi.w  #0x3FFF, %d2
+    ori.w   #0x4000, %d2
+#else
     move.w  #VDP_BANK0_COMMAND, %d2
     tst.w   back_bank
     beq.s   .dma_command
-    move.w  #VDP_BANK1_COMMAND, %d2 | 0x0020 + TILE_BYTES
+    move.w  #VDP_BANK1_COMMAND, %d2
+#endif
 .dma_command:
     | Do not let the IRQ status read reset a half-written VDP command.
     move.w  %sr, -(%sp)
     ori.w   #0x0700, %sr
     move.w  %d2, (%a0)
+#if VISUAL_PROFILE || VDP_MARGIN_BLANKING
+    move.w  %d1, (%a0)
+#else
     move.w  #0x0080, (%a0)
+#endif
 .dma_wait:
     move.w  (%a0), %d2
+#if VISUAL_PROFILE || VDP_MARGIN_BLANKING
+    btst    #7, %d2
+    beq.s   .profile_no_vblank
+    addq.l  #1, vblank_counter
+.profile_no_vblank:
+#endif
     btst    #1, %d2             | DMA busy
     bne.s   .dma_wait
     move.w  (%sp)+, %sr
-
+#if VISUAL_PROFILE || VDP_MARGIN_BLANKING
+    move.l  (%sp)+, %d2
+    rts
+.dma_present:
+    move.l  %d2, -(%sp)
+#if VISUAL_PROFILE && STAGE_WAIT_ENABLED
+    jsr     profile_wait
+#endif
+#endif
     | DMA can extend into active display. Flip only on the NEXT VBlank.
+#if STAGE_WAIT_ENABLED
     jsr     vdp_vsync
+#endif
     lea     0xC00004, %a0
     move.w  #0x8230, %d2
     tst.w   back_bank
@@ -242,6 +343,28 @@ vdp_dma_tiles:
     move.w  %d2, (%a0)
     eori.w  #1, back_bank
     move.l  (%sp)+, %d2
+    rts
+
+| Only launch 1024-byte DMA when the blanked margin has enough time left.
+| Codes through 244 are safe in both NTSC and PAL VBlank, including their
+| repeated counter codes. The last 11 codes are excluded for the DMA guard.
+| Caller registers d2-d4/a2 (chunk bookkeeping) are preserved.
+    .global vdp_wait_dma_margin
+vdp_wait_dma_margin:
+#if VDP_MARGIN_BLANKING
+.margin_wait:
+    moveq   #0, %d0
+    move.b  0xC00008, %d0
+    cmpi.w  #VDP_VISIBLE_TOP-VDP_DMA_GUARD_LINES, %d0
+    bls.s   .margin_ready
+    cmpi.w  #VDP_VISIBLE_BOTTOM+1, %d0
+    blo.s   .margin_wait
+    cmpi.w  #255-VDP_DMA_GUARD_LINES-1, %d0
+    bhi.s   .margin_wait
+.margin_ready:
+    tst.b   display_enabled
+    bne.s   .margin_wait
+#endif
     rts
 
 vdp_vsync:
@@ -277,3 +400,6 @@ vblank_counter:
 
 back_bank:
     .word   0
+display_enabled:
+    .byte   0
+    .align 2
