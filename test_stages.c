@@ -15,12 +15,14 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(frame_buffer); ++i)
         if (frame_buffer[i] != 0x0d) return 2;
 #elif !STAGE_PROJ_ENABLED
-    if (!fills) return 3;
     for (int x = 0; x < SCREEN_W; ++x)
         for (int y = 0; y < SCREEN_H; ++y)
             if (frame_buffer[x * SCREEN_H + y] != FB_PIXEL(y < HALF_H ? 1 : 2)) return 4;
 #else
-    if (!fills) return 5;
+    unsigned changed = 0;
+    for (unsigned i = 0; i < sizeof(frame_buffer); ++i)
+        changed += frame_buffer[i] != 0x0d;
+    if (!changed) return 5;
 #endif
     puts("Renderer work bypass PASS");
     return 0;

@@ -44,7 +44,9 @@ int main(void) {
     vdp_init();
     vdp_load_palette(palette);
     vdp_setup_tilemap();
+#if HUD_ENABLED
     hud_init();
+#endif
 
 
     Player player = player_start;
@@ -67,10 +69,12 @@ int main(void) {
     if (spawn_sector != NO_SECTOR)
         player.z = ((int32_t)sectors[spawn_sector].floor_h + 48) * 65536L;
 
+#if HUD_ENABLED
     FpsCounter fps;
     int16_t refresh_hz = (*(volatile uint8_t *)0xA10001 & 0x40) ? 50 : 60;
     fps_init(&fps, vblank_counter, refresh_hz);
     profile_init(refresh_hz);
+#endif
 
     while (1) {
         raster_stage(RASTER_HUD);
@@ -109,10 +113,12 @@ int main(void) {
 #endif
         render_bsp(&player);
         raster_stage(RASTER_HUD);
-#if HUD_MINIMAP_ENABLED && STAGE_HUD_ENABLED
+#if HUD_ENABLED && HUD_MINIMAP_ENABLED && STAGE_HUD_ENABLED
         draw_minimap(&player);
 #endif
+#if HUD_ENABLED
         draw_fps(&fps);
+#endif
 #if STAGE_CONV_ENABLED
         raster_stage(RASTER_CONVERT);
         convert_fb_to_tiles_asm(frame_buffer, vdp_tile_buffer);
@@ -125,9 +131,11 @@ int main(void) {
         vdp_vsync();
 #endif
         raster_stage(RASTER_HUD);
+#if HUD_ENABLED
         hud_upload();
         fps_record_frame(&fps, vblank_counter);
         profile_frame_end();
+#endif
     }
 
     return 0;

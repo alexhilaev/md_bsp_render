@@ -1,6 +1,7 @@
 #include "bsp.h"
 #include "raster_profile.h"
 #include "inv_z.h"
+#include "inv_dx.h"
 
 /* --- Профайлер на базе VDP V-counter (0xC00008) --- */
 #define VDP_VCOUNTER (*(volatile uint8_t *)0xC00008)
@@ -102,10 +103,34 @@ int16_t test_height_y(int16_t height, int32_t eye, int32_t inverse) {
 }
 #endif
 
-static void span(int16_t x, int16_t top, int16_t bottom, uint32_t color) {
+/* All fill colors repeat the same byte. Peel to longword alignment for
+ * portable C as well as the 68000, and permit aliasing the byte framebuffer. */
+typedef uint32_t FillWord __attribute__((__may_alias__));
+static inline __attribute__((always_inline))
+void fill_column(uint8_t *dst, int16_t count, uint32_t color) {
+    while (count > 0 && ((uintptr_t)dst & 3U)) {
+        *dst++ = (uint8_t)color;
+        --count;
+    }
+    while (count >= 4) {
+        *(FillWord *)dst = color;
+        dst += 4;
+        count -= 4;
+    }
+    while (count-- > 0) *dst++ = (uint8_t)color;
+}
+
+#ifdef HEIGHT_TEST
+void test_fill_column(uint8_t *dst, int16_t count, uint32_t color) {
+    fill_column(dst, count, color);
+}
+#endif
+
+static inline __attribute__((always_inline))
+void span(int16_t x, int16_t top, int16_t bottom, uint32_t color) {
     if (!STAGE_DRAW_ENABLED) return;
     if (bottom > top) {
-        draw_column_asm(frame_buffer + x * SCREEN_H + top, bottom - top, color);
+        fill_column(frame_buffer + x * SCREEN_H + top, bottom - top, color);
     }
 }
 
@@ -264,7 +289,7 @@ static inline void wall_span(int16_t x, int16_t top, int16_t bottom,
                              int16_t edge_top, int16_t edge_bottom,
                              uint32_t color) {
     if (bottom <= top) return;
-    draw_column_asm(frame_buffer + x * SCREEN_H + top, bottom - top, color);
+    fill_column(frame_buffer + x * SCREEN_H + top, bottom - top, color);
     uint8_t *column = frame_buffer + x * SCREEN_H;
     if (top == edge_top && edge_top > 0) column[top] = RASTER_OUTLINE_BLACK;
     if (bottom == edge_bottom && edge_bottom < SCREEN_H) column[bottom - 1] = RASTER_OUTLINE_BLACK;
@@ -275,6 +300,42 @@ static inline void wall_span(int16_t x, int16_t top, int16_t bottom,
 typedef struct {
     int32_t y[4], step[4];
 } HeightSteps;
+
+/* Upper half of a 32x32 product using only native word multiplies. */
+static inline uint32_t multiply_high(uint32_t a, uint32_t b) {
+    uint32_t low = multiply_words((uint16_t)a, (uint16_t)b);
+    uint32_t middle = multiply_words((uint16_t)(a >> 16), (uint16_t)b) + (low >> 16);
+    uint32_t high = middle >> 16;
+    middle = (middle & 65535U) + multiply_words((uint16_t)a, (uint16_t)(b >> 16));
+    return multiply_words((uint16_t)(a >> 16), (uint16_t)(b >> 16)) + high + (middle >> 16);
+}
+
+static int32_t height_step(int32_t delta, uint16_t width) {
+    if (width == 1) return delta;
+    uint32_t magnitude = delta < 0 ? -(uint32_t)delta : (uint32_t)delta;
+    uint32_t q = multiply_high(magnitude, inv_dx[width]);
+    /* floor(2^32/width) underestimates by at most one. Retain exact
+     * truncation toward zero, including endpoint differences near INT32_MAX. */
+    uint32_t product = multiply_words((uint16_t)q, width) +
+                      (multiply_words((uint16_t)(q >> 16), width) << 16);
+    if (magnitude - product >= width) ++q;
+    return delta < 0 ? -(int32_t)q : (int32_t)q;
+}
+
+/* magnitude <=120000, inverse <=65536: split the 17-bit magnitude
+ * instead of narrowing it and silently truncating tall valid sectors. */
+static inline uint32_t height_pixels(uint32_t magnitude, uint32_t inverse) {
+    uint16_t low = magnitude, high = magnitude >> 16;
+    uint16_t coarse = inverse >> 8, fine = inverse & 255U;
+    if (!high)
+        return (multiply_words(low, coarse) << 6) +
+               (multiply_words(low, fine) >> 2);
+    uint32_t a = multiply_words(low, coarse) +
+                 (multiply_words(high, coarse) << 16);
+    uint32_t b = multiply_words(low, fine) +
+                 (multiply_words(high, fine) << 16);
+    return (a << 6) + (b >> 2);
+}
 
 static int prepare_heights(const Seg *wall, int32_t eye, int32_t first,
                            int32_t last, int16_t width, HeightSteps *out) {
@@ -303,14 +364,13 @@ static int prepare_heights(const Seg *wall, int32_t eye, int32_t first,
             uint32_t inverse = j ? (uint32_t)last : (uint32_t)first;
             /* scaled * inverse / 4, without a 64-bit helper or overflow.
              * Keep fractional precision instead of rounding to pixels. */
-            uint32_t pixels = (magnitude * (inverse >> 8) << 6) +
-                              ((magnitude * (inverse & 255U)) >> 2);
+            uint32_t pixels = height_pixels(magnitude, inverse);
             endpoints[j] = HALF_H * 65536L +
                            (scaled < 0 ? (int32_t)pixels : -(int32_t)pixels);
         }
         out->y[i] = endpoints[0];
         out->step[i] = width > 1 ?
-            (endpoints[1] - endpoints[0]) / (width - 1) : 0;
+            height_step(endpoints[1] - endpoints[0], width - 1) : 0;
     }
     return 1;
 }
@@ -332,7 +392,8 @@ static int16_t stepped_y(int32_t y) {
     return (int16_t)(y >> 16);
 }
 
-static void draw_hit(int16_t x, const Seg *wall, int32_t depth, int32_t eye,
+static inline __attribute__((always_inline))
+void draw_hit(int16_t x, const Seg *wall, int32_t depth, int32_t eye,
                      const HeightSteps *heights,
                      int16_t *top_out, int16_t *bottom_out) {
     int16_t top = *top_out, bottom = *bottom_out;

@@ -2,7 +2,7 @@ CC = m68k-linux-gnu-gcc
 LD = m68k-linux-gnu-ld
 OBJCOPY = m68k-linux-gnu-objcopy
 OBJDUMP = m68k-linux-gnu-objdump
-CFLAGS = -m68000 -O2 -fomit-frame-pointer -fno-builtin -ffreestanding -Wall -Wextra
+CFLAGS = -m68000 -O3 -fomit-frame-pointer -fno-builtin -ffreestanding -Wall -Wextra
 ASFLAGS = -m68000 -x assembler-with-cpp
 
 # make PROFILE=1 enables the stable HUD timing chart; PROFILE=0 disables it.
@@ -47,7 +47,7 @@ boot.o: boot.s
 draw_col.o: draw_col.s
 	$(CC) $(ASFLAGS) -c draw_col.s -o draw_col.o
 
-bsp_render.o: bsp_render.c bsp.h inv_z.h
+bsp_render.o: bsp_render.c bsp.h inv_z.h inv_dx.h
 	$(CC) $(CFLAGS) -c bsp_render.c -o bsp_render.o
 
 trig_tables.o: trig_tables.c

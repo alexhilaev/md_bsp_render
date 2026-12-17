@@ -2,6 +2,11 @@
 #define RENDER_CONFIG_H
 
 /* Shared by C and the preprocessed 68000 assembly. */
+/* Master overlay switch: hides minimap, FPS and profiler, but keeps controls.
+ * Independent of STAGE_HUD_ENABLED, which is an input/update diagnostic. */
+#ifndef HUD_ENABLED
+#define HUD_ENABLED 0
+#endif
 /* Temporary HUD switch: retain map code/tests, skip drawing and transfers. */
 #define HUD_MINIMAP_ENABLED 0
 
@@ -55,7 +60,7 @@
 /* Camera-forward far plane in map units; 0 restores unlimited distance.
  * Keep it configurable for profiling and regression builds. */
 #ifndef VIEW_DISTANCE
-#define VIEW_DISTANCE 1024
+#define VIEW_DISTANCE 2048
 #endif
 #if VIEW_DISTANCE < 0 || VIEW_DISTANCE > 32767
 #error VIEW_DISTANCE must be between 0 and 32767

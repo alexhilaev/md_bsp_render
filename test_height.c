@@ -1,6 +1,24 @@
 #include "bsp.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+extern void test_fill_column(uint8_t *dst, int16_t count, uint32_t color);
+static int check_fill(void) {
+    uint8_t buffer[SCREEN_H + 16];
+    for (unsigned color = 0; color < 256; ++color)
+        for (unsigned offset = 4; offset < 8; ++offset)
+            for (int16_t count = -1; count <= SCREEN_H; ++count) {
+                memset(buffer, 0xa5, sizeof(buffer));
+                test_fill_column(buffer + offset, count, color * 0x01010101UL);
+                for (unsigned i = 0; i < sizeof(buffer); ++i) {
+                    unsigned expected = count > 0 && i >= offset && i < offset + count ? color : 0xa5;
+                    if (buffer[i] != expected) return 1;
+                }
+            }
+    puts("Inline longword fill: all bytes, alignments, lengths and canaries PASS");
+    return 0;
+}
 
 extern int16_t test_height_y(int16_t height, int32_t eye, int32_t inverse);
 extern int test_height_steps(uint16_t index, int32_t eye, int32_t first,
@@ -60,7 +78,7 @@ static int check(int16_t h, int32_t eye, int32_t inverse) {
     return 0;
 }
 int main(void) {
-    if (check_steps()) return 1;
+    if (check_fill() || check_steps()) return 1;
     static const int32_t depths[] = {0,1,255,256,257,1023,1024,32767,32768,65535,65536};
     for (int32_t h = -32768; h <= 32767; ++h)
         for (unsigned i = 0; i < sizeof(depths)/sizeof(depths[0]); ++i)
