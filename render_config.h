@@ -57,10 +57,41 @@
 #define STAGE_HUD_ENABLED 1
 #endif
 
-/* Camera-forward far plane in map units; 0 restores unlimited distance.
+/* Experimental lossy LOD: discard one-column distant segments, including
+ * walls/portals. May expose background or geometry behind small details. */
+#ifndef DISTANT_THIN_SEG_CULL_ENABLED
+#define DISTANT_THIN_SEG_CULL_ENABLED 1
+#endif
+#ifndef DISTANT_THIN_SEG_CULL_DISTANCE
+#define DISTANT_THIN_SEG_CULL_DISTANCE 384
+#endif
+#if DISTANT_THIN_SEG_CULL_DISTANCE < 4 || DISTANT_THIN_SEG_CULL_DISTANCE > 32767
+#error DISTANT_THIN_SEG_CULL_DISTANCE must be between 4 and 32767
+#endif
+
+/* Experimental portal LOD: omit small distant risers/lintels. The maximum
+ * height is inclusive. This relaxes occlusion and can reveal hidden geometry. */
+#ifndef DISTANT_PORTAL_LOD_ENABLED
+#define DISTANT_PORTAL_LOD_ENABLED 1
+#endif
+#ifndef DISTANT_PORTAL_LOD_DISTANCE
+#define DISTANT_PORTAL_LOD_DISTANCE 512
+#endif
+#ifndef DISTANT_PORTAL_LOD_MAX_HEIGHT
+#define DISTANT_PORTAL_LOD_MAX_HEIGHT 16
+#endif
+#if DISTANT_PORTAL_LOD_DISTANCE < 4 || DISTANT_PORTAL_LOD_DISTANCE > 32767
+#error DISTANT_PORTAL_LOD_DISTANCE must be between 4 and 32767
+#endif
+#if DISTANT_PORTAL_LOD_MAX_HEIGHT < 0 || DISTANT_PORTAL_LOD_MAX_HEIGHT > 32767
+#error DISTANT_PORTAL_LOD_MAX_HEIGHT must be between 0 and 32767
+#endif
+
+/* Camera-forward far plane in map units; unresolved background is black.
+ * 0 restores unlimited distance and the default ceiling/floor background.
  * Keep it configurable for profiling and regression builds. */
 #ifndef VIEW_DISTANCE
-#define VIEW_DISTANCE 2048
+#define VIEW_DISTANCE 768
 #endif
 #if VIEW_DISTANCE < 0 || VIEW_DISTANCE > 32767
 #error VIEW_DISTANCE must be between 0 and 32767

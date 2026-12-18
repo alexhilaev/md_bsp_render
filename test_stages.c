@@ -17,7 +17,11 @@ int main(void) {
 #elif !STAGE_PROJ_ENABLED
     for (int x = 0; x < SCREEN_W; ++x)
         for (int y = 0; y < SCREEN_H; ++y)
+#if VIEW_DISTANCE > 0
+            if (frame_buffer[x * SCREEN_H + y] != 0) return 4;
+#else
             if (frame_buffer[x * SCREEN_H + y] != FB_PIXEL(y < HALF_H ? 1 : 2)) return 4;
+#endif
 #else
     unsigned changed = 0;
     for (unsigned i = 0; i < sizeof(frame_buffer); ++i)

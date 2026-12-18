@@ -38,7 +38,7 @@ extern const int16_t sin_table[1024], cos_table[1024];
  * Unpartitioned demo geometry retains the depth-sorted reference path. */
 typedef struct {
     int32_t left, right, inverse_left, inverse_step;
-    uint16_t seg;
+    uint16_t seg, portal_lod;
 } Projected;
 typedef struct { int16_t min_x, min_y, max_x, max_y; } Bounds;
 /* Bounds/traversal storage and the flat-map projection list are never used
@@ -134,6 +134,19 @@ void span(int16_t x, int16_t top, int16_t bottom, uint32_t color) {
     }
 }
 
+/* Fill only unresolved intervals; finite-distance views end in black. */
+static inline void background_span(int16_t x, int16_t top, int16_t bottom) {
+#if VIEW_DISTANCE > 0
+    span(x, top, bottom, 0);
+#else
+    int16_t middle = HALF_H;
+    if (middle < top) middle = top;
+    if (middle > bottom) middle = bottom;
+    span(x, top, middle, FB_COLOR32(0x01010101));
+    span(x, middle, bottom, FB_COLOR32(0x02020202));
+#endif
+}
+
 /* Most map-relative coordinates fit a signed word. Keep that fact visible
  * to GCC so the 68000 uses MULS.W, not the three-multiply __mulsi3 helper. */
 static inline void camera_space(int32_t x, int32_t y, int16_t s, int16_t c,
@@ -181,6 +194,30 @@ int32_t test_project_offset(int32_t t, int32_t z) {
 }
 #endif
 
+#define PORTAL_LOD_UPPER 1U
+#define PORTAL_LOD_LOWER 2U
+
+static uint16_t portal_lod(const Seg *wall, int32_t az, int32_t bz) {
+#if DISTANT_PORTAL_LOD_ENABLED
+    if (az <= DISTANT_PORTAL_LOD_DISTANCE || bz <= DISTANT_PORTAL_LOD_DISTANCE ||
+        wall->back_sector == NO_SECTOR) return 0;
+    const Sector *front = &sectors[wall->front_sector];
+    const Sector *back = &sectors[wall->back_sector];
+    int32_t floor = front->floor_h > back->floor_h ? front->floor_h : back->floor_h;
+    int32_t ceiling = front->ceil_h < back->ceil_h ? front->ceil_h : back->ceil_h;
+    if (floor >= ceiling) return 0;
+    uint16_t flags = 0;
+    int32_t upper = (int32_t)front->ceil_h - ceiling;
+    int32_t lower = floor - front->floor_h;
+    if (upper > 0 && upper <= DISTANT_PORTAL_LOD_MAX_HEIGHT) flags |= PORTAL_LOD_UPPER;
+    if (lower > 0 && lower <= DISTANT_PORTAL_LOD_MAX_HEIGHT) flags |= PORTAL_LOD_LOWER;
+    return flags;
+#else
+    (void)wall; (void)az; (void)bz;
+    return 0;
+#endif
+}
+
 static int project_seg(uint16_t index, const Player *p, int16_t s, int16_t c, Projected *out) {
     if (!STAGE_PROJ_ENABLED) return 0;
     const Seg *seg = &segs[index];
@@ -211,13 +248,27 @@ static int project_seg(uint16_t index, const Player *p, int16_t s, int16_t c, Pr
     int32_t left = HALF_W + project_offset(bt, bz, inverse_left);
     /* Front sector lies to the left of the directed segment. */
     if (right <= left || right <= 0 || left >= SCREEN_W) return 0;
+#if DISTANT_THIN_SEG_CULL_ENABLED
+    /* Test the full projected width, not the screen-clipped interval: a wide
+     * wall barely entering the viewport must not be treated as tiny detail. */
+    if (az > DISTANT_THIN_SEG_CULL_DISTANCE &&
+        bz > DISTANT_THIN_SEG_CULL_DISTANCE && right - left < 2) return 0;
+#endif
     out->left = left;
     out->right = right;
     out->inverse_left = inverse_left;
     out->inverse_step = (inverse_right - inverse_left) / (right - left);
     out->seg = index;
+    out->portal_lod = portal_lod(seg, az, bz);
     return 1;
 }
+
+#ifdef THIN_SEG_TEST
+int test_project_seg(uint16_t index, const Player *p) {
+    Projected q;
+    return project_seg(index, p, 0, 16384, &q);
+}
+#endif
 
 static int prepare_tree(void);
 
@@ -338,7 +389,7 @@ static inline uint32_t height_pixels(uint32_t magnitude, uint32_t inverse) {
 }
 
 static int prepare_heights(const Seg *wall, int32_t eye, int32_t first,
-                           int32_t last, int16_t width, HeightSteps *out) {
+                           int32_t last, int16_t width, uint16_t lod, HeightSteps *out) {
     const Sector *front = &sectors[wall->front_sector];
     int16_t heights[4] = {front->ceil_h, front->floor_h,
                           front->ceil_h, front->floor_h};
@@ -347,6 +398,8 @@ static int prepare_heights(const Seg *wall, int32_t eye, int32_t first,
         if (back->ceil_h < heights[2]) heights[2] = back->ceil_h;
         if (back->floor_h > heights[3]) heights[3] = back->floor_h;
     }
+    if (lod & PORTAL_LOD_UPPER) heights[2] = heights[0];
+    if (lod & PORTAL_LOD_LOWER) heights[3] = heights[1];
     if (first < 0 || first > 65536L || last < 0 || last > 65536L) return 0;
     for (unsigned i = 0; i < 4; ++i) {
         if (i >= 2 && heights[i] == heights[i - 2]) {
@@ -379,7 +432,7 @@ static int prepare_heights(const Seg *wall, int32_t eye, int32_t first,
 int test_height_steps(uint16_t index, int32_t eye, int32_t first,
                       int32_t last, int16_t width, int16_t x, int32_t *result) {
     HeightSteps heights;
-    if (!prepare_heights(&segs[index], eye, first, last, width, &heights)) return 0;
+    if (!prepare_heights(&segs[index], eye, first, last, width, 0, &heights)) return 0;
     for (unsigned i = 0; i < 4; ++i)
         result[i] = heights.y[i] + heights.step[i] * x;
     return 1;
@@ -394,7 +447,7 @@ static int16_t stepped_y(int32_t y) {
 
 static inline __attribute__((always_inline))
 void draw_hit(int16_t x, const Seg *wall, int32_t depth, int32_t eye,
-                     const HeightSteps *heights,
+                     const HeightSteps *heights, uint16_t lod,
                      int16_t *top_out, int16_t *bottom_out) {
     int16_t top = *top_out, bottom = *bottom_out;
     const Sector *front = &sectors[wall->front_sector];
@@ -428,8 +481,10 @@ void draw_hit(int16_t x, const Seg *wall, int32_t depth, int32_t eye,
         return;
     }
 
-    int16_t edge_upper = heights ? stepped_y(heights->y[2]) : height_y(opening_ceil, eye, depth);
-    int16_t edge_lower = heights ? stepped_y(heights->y[3]) : height_y(opening_floor, eye, depth);
+    int16_t edge_upper = (lod & PORTAL_LOD_UPPER) ? edge_ceiling :
+        heights ? stepped_y(heights->y[2]) : height_y(opening_ceil, eye, depth);
+    int16_t edge_lower = (lod & PORTAL_LOD_LOWER) ? edge_floor :
+        heights ? stepped_y(heights->y[3]) : height_y(opening_floor, eye, depth);
 
     int16_t upper = edge_upper, lower = edge_lower;
     if (upper < top) upper = top;
@@ -437,13 +492,28 @@ void draw_hit(int16_t x, const Seg *wall, int32_t depth, int32_t eye,
     if (lower < upper) lower = upper;
     if (lower > bottom) lower = bottom;
     uint32_t wall_color = surface_color(wall->wall_color);
-    wall_span(x, top, upper, edge_ceiling, edge_upper, wall_color);
-    wall_span(x, lower, bottom, edge_lower, edge_floor, wall_color);
+    if (!(lod & PORTAL_LOD_UPPER))
+        wall_span(x, top, upper, edge_ceiling, edge_upper, wall_color);
+    if (!(lod & PORTAL_LOD_LOWER))
+        wall_span(x, lower, bottom, edge_lower, edge_floor, wall_color);
     top = upper;
     bottom = lower;
     *top_out = top;
     *bottom_out = bottom;
 }
+
+#ifdef PORTAL_LOD_TEST
+uint16_t test_portal_lod(uint16_t index, int32_t az, int32_t bz,
+                         int use_steps, int16_t *top, int16_t *bottom) {
+    const Seg *wall = &segs[index];
+    uint16_t lod = portal_lod(wall, az, bz);
+    HeightSteps heights;
+    int32_t inverse = 262144L / az;
+    int ready = use_steps && prepare_heights(wall, 48, inverse, inverse, 1, lod, &heights);
+    draw_hit(0, wall, inverse, 48, ready ? &heights : 0, lod, top, bottom);
+    return lod;
+}
+#endif
 
 /* Max heap: nearest intersection first, with the original stable tie order.
  * Build in linear time and pop only until the column is occluded. */
@@ -486,8 +556,7 @@ static void render_flat(const Player *p) {
     for (int16_t x = 0; x < SCREEN_W; ++x) {
         raster_stage(RASTER_DRAW);
         t = prof_start();
-        span(x, 0, HALF_H, FB_COLOR32(0x01010101));
-        span(x, HALF_H, SCREEN_H, FB_COLOR32(0x02020202));
+        background_span(x, 0, SCREEN_H);
         prof_lines[PROF_CLEAR] += prof_diff(t);
 
         raster_stage(RASTER_CULL);
@@ -525,13 +594,13 @@ static void render_flat(const Player *p) {
                 int32_t first = q->inverse_left + q->inverse_step * (left - q->left);
                 HeightSteps heights;
                 int use_heights = prepare_heights(wall, eye, first,
-                    first + q->inverse_step * (right - left - 1), right - left, &heights);
+                    first + q->inverse_step * (right - left - 1), right - left, q->portal_lod, &heights);
                 if (use_heights)
                     for (unsigned edge = 0; edge < 4; ++edge)
                         heights.y[edge] += heights.step[edge] * (x - left);
-                draw_hit(x, wall, depth, eye, use_heights ? &heights : 0, &top, &bottom);
+                draw_hit(x, wall, depth, eye, use_heights ? &heights : 0, q->portal_lod, &top, &bottom);
 #else
-                draw_hit(x, wall, depth, eye, 0, &top, &bottom);
+                draw_hit(x, wall, depth, eye, 0, q->portal_lod, &top, &bottom);
 #endif
             }
             prof_lines[PROF_DRAW] += prof_diff(t);
@@ -751,7 +820,7 @@ static void render_tree(const Player *p) {
             HeightSteps heights;
             int use_heights = STAGE_DRAW_ENABLED && prepare_heights(&segs[q.seg],
                 p->z >> 16, depth, depth + q.inverse_step * (right - left - 1),
-                right - left, &heights);
+                right - left, q.portal_lod, &heights);
             for (int16_t x = left; x < right; ++x, depth += q.inverse_step) {
                 /* Advance even across occluded/distance-rejected columns. */
                 if (use_heights && x != left)
@@ -763,7 +832,7 @@ static void render_tree(const Player *p) {
                 if (depth < (262144L + VIEW_DISTANCE - 1) / VIEW_DISTANCE) continue;
 #endif
                 if (STAGE_DRAW_ENABLED) draw_hit(x, &segs[q.seg], depth, p->z >> 16,
-                         use_heights ? &heights : 0, &clip_top[x], &clip_bottom[x]);
+                         use_heights ? &heights : 0, q.portal_lod, &clip_top[x], &clip_bottom[x]);
                 if (clip_top[x] >= clip_bottom[x] && !--open_columns) {
 #ifdef BSP_VIS_TEST
                     bsp_test_rejected += count;
@@ -780,12 +849,7 @@ static void render_tree(const Player *p) {
      * distance rejection, empty views and positions outside the map. */
     raster_stage(RASTER_DRAW);
     for (int16_t x = 0; x < SCREEN_W; ++x) {
-        int16_t top = clip_top[x], bottom = clip_bottom[x];
-        int16_t middle = HALF_H;
-        if (middle < top) middle = top;
-        if (middle > bottom) middle = bottom;
-        span(x, top, middle, FB_COLOR32(0x01010101));
-        span(x, middle, bottom, FB_COLOR32(0x02020202));
+        background_span(x, clip_top[x], clip_bottom[x]);
     }
 }
 

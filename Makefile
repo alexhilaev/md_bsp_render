@@ -6,7 +6,7 @@ CFLAGS = -m68000 -O3 -fomit-frame-pointer -fno-builtin -ffreestanding -Wall -Wex
 ASFLAGS = -m68000 -x assembler-with-cpp
 
 # make PROFILE=1 enables the stable HUD timing chart; PROFILE=0 disables it.
-PROFILE ?= 1
+PROFILE ?= 0
 CFLAGS += -DVISUAL_PROFILE=$(PROFILE)
 ASFLAGS += -DVISUAL_PROFILE=$(PROFILE)
 
@@ -85,6 +85,16 @@ TEST_SOURCES = test_render.c bsp_render.c test_level.c trig_tables.c minimap.c f
 test:
 	@set -eu; tmp=$$(mktemp -d /tmp/bsp-tests.XXXXXX); \
 	echo "Test artifacts: $$tmp"; \
+	for lod in 0 1; do \
+	  $(HOSTCC) $(TEST_CPPFLAGS) -DPORTAL_LOD_TEST -DDISTANT_PORTAL_LOD_ENABLED=$$lod -DDISTANT_PORTAL_LOD_DISTANCE=512 -DDISTANT_PORTAL_LOD_MAX_HEIGHT=16 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_portal_lod.c bsp_render.c trig_tables.c -o "$$tmp/portal-lod-host"; \
+	  "$$tmp/portal-lod-host"; \
+	  $(CC) $(TEST_CPPFLAGS) -DPORTAL_LOD_TEST -DDISTANT_PORTAL_LOD_ENABLED=$$lod -DDISTANT_PORTAL_LOD_DISTANCE=512 -DDISTANT_PORTAL_LOD_MAX_HEIGHT=16 -m68000 -O2 -static -Wl,-z,noexecstack test_portal_lod.c bsp_render.c trig_tables.c -o "$$tmp/portal-lod-m68k"; \
+	  $(QEMU) "$$tmp/portal-lod-m68k"; \
+	  $(HOSTCC) $(TEST_CPPFLAGS) -DTHIN_SEG_TEST -DDISTANT_THIN_SEG_CULL_ENABLED=$$lod -DDISTANT_THIN_SEG_CULL_DISTANCE=384 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_thin_seg.c bsp_render.c trig_tables.c -o "$$tmp/thin-host"; \
+	  "$$tmp/thin-host"; \
+	  $(CC) $(TEST_CPPFLAGS) -DTHIN_SEG_TEST -DDISTANT_THIN_SEG_CULL_ENABLED=$$lod -DDISTANT_THIN_SEG_CULL_DISTANCE=384 -m68000 -O2 -static -Wl,-z,noexecstack test_thin_seg.c bsp_render.c trig_tables.c -o "$$tmp/thin-m68k"; \
+	  $(QEMU) "$$tmp/thin-m68k"; \
+	done; \
 	$(HOSTCC) $(TEST_CPPFLAGS) -DHOST_TEST -DBSP_VIS_TEST -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all test_simple.c level_simple.c bsp_render.c trig_tables.c -o "$$tmp/simple-host"; \
 	"$$tmp/simple-host"; \
 	$(CC) $(TEST_CPPFLAGS) -m68000 -DBSP_VIS_TEST -O2 -static -Wl,-z,noexecstack test_simple.c level_simple.c bsp_render.c trig_tables.c -x assembler-with-cpp draw_col.s -x none -o "$$tmp/simple-m68k"; \

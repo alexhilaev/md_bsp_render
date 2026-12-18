@@ -18,7 +18,7 @@ int main(void) {
     if (bsp_test_leaves || bsp_test_projected || bsp_test_rejected != 1) return 2;
     for (int x = 0; x < SCREEN_W; ++x)
         for (int y = 0; y < SCREEN_H; ++y)
-            if (frame_buffer[x * SCREEN_H + y] != FB_PIXEL(y < HALF_H ? 1 : 2)) return 3;
+            if (frame_buffer[x * SCREEN_H + y] != 0) return 3;
     puts("Far plane: near geometry retained, distant root rejected before segment projection PASS");
     return 0;
 }

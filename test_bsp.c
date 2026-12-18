@@ -83,7 +83,7 @@ int main(void) {
         return 1;
     }
     if (frame_buffer[HALF_W * SCREEN_H + HALF_H] !=
-        FB_PIXEL(VIEW_DISTANCE > 0 && VIEW_DISTANCE < 448 ? 2 : 7)) {
+        FB_PIXEL(VIEW_DISTANCE > 0 && VIEW_DISTANCE < 448 ? 0 : 7)) {
         fputs("Far room not visible through opening\n", stderr);
         return 1;
     }
